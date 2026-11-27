@@ -835,6 +835,7 @@ local CardInfo = {
     ["Lighting & World"] = {desc="Lighting and world rendering", column=2, open=true},
     ["Custom flags"] = {desc="Manage additional engine flags", column=1, open=true},
     ["Import / Export JSON"] = {desc="Transfer your flag configuration", column=2, open=true},
+    ["Sword Colors"] = {name="Sword Colour", desc="Overrides sword model, VFX and slash colours", primary="SwordColorToggle", column=1, open=true},
 }
 function Section:_refreshBorder()
     UITheme.Manager.bind(self._stroke,"Color",(self._enabled or self._hover) and "BorderActive" or "Border")
@@ -1195,6 +1196,7 @@ local LOAD_PRIORITY = {
     AvatarSaver = 10, LockTarget = 10,
     Accuracy    = 10, SpamRPS     = 10, FPSCap     = 10,
     CurveMode   = 10, HLR = 10, HLG = 10, HLB = 10,
+    SCPreset = 10, SCR = 10, SCG = 10, SCB = 10,
     APKey = 20, SpamKey = 20, TBKey = 20,
     CursorKey = 20, LockKey = 20, GUIToggleKey = 20,
     ModelToggle = 30, FXToggle = 30, AnimationToggle = 30, AvatarChanger = 30,
@@ -6721,6 +6723,688 @@ do
             notify({Title = "Thunder Dash", Content = "0 Cooldown Off", Duration = 2})
         end
     end})
+
+-- ============================================================================
+-- Full sword colour override (model + VFX + slash), with exact revert
+-- UI: colour presets + RGB sliders only
+-- ============================================================================
+do
+    local PRESET_COLORS = {
+        Red    = Color3.fromRGB(255, 60, 60),
+        Orange = Color3.fromRGB(255, 140, 40),
+        Gold   = Color3.fromRGB(255, 200, 60),
+        Lime   = Color3.fromRGB(110, 255, 90),
+        Green  = Color3.fromRGB(0, 200, 90),
+        Cyan   = Color3.fromRGB(0, 200, 255),
+        Blue   = Color3.fromRGB(60, 120, 255),
+        Purple = Color3.fromRGB(170, 80, 255),
+        Pink   = Color3.fromRGB(255, 105, 200),
+        White  = Color3.fromRGB(255, 255, 255),
+        Black  = Color3.fromRGB(15, 15, 15),
+    }
+    local PRESET_ORDER = {"Red", "Orange", "Gold", "Lime", "Green", "Cyan",
+        "Blue", "Purple", "Pink", "White", "Black"}
+
+    local function clampByte(n)
+        n = tonumber(n) or 0
+        return math.clamp(math.floor(n + 0.5), 0, 255)
+    end
+    local function colorFromBytes(r, g, b)
+        return Color3.fromRGB(clampByte(r), clampByte(g), clampByte(b))
+    end
+    local function colorToHex(c)
+        return ("#%02X%02X%02X"):format(
+            math.floor(c.R * 255 + 0.5), math.floor(c.G * 255 + 0.5), math.floor(c.B * 255 + 0.5))
+    end
+    local function colorToBytes(c)
+        return math.floor(c.R * 255 + 0.5), math.floor(c.G * 255 + 0.5), math.floor(c.B * 255 + 0.5)
+    end
+
+    -- --------------------------------------------------------- part override
+    -- Textures / PBR maps / decals are stripped so the flat colour always shows
+    -- (MeshPart.Color is ignored while a SurfaceAppearance is attached).
+    local function newPartStore() return setmetatable({}, {__mode = "k"}) end
+    local function newVFXStore()
+        return {
+            color = setmetatable({}, {__mode = "k"}),
+            beam2 = setmetatable({}, {__mode = "k"}),
+            light = setmetatable({}, {__mode = "k"}),
+        }
+    end
+
+    local function partRecord(store, part)
+        local rec = store[part]
+        if rec then return rec end
+        rec = {
+            color = part.Color, texture = nil,
+            meshes = {}, surfaces = {}, overlays = {}, seen = {},
+        }
+        store[part] = rec
+        return rec
+    end
+
+    local function partOverride(store, part, color)
+        local rec = partRecord(store, part)
+        pcall(function() part.Color = color end)
+        -- strip whatever is masking the colour at this moment; the game re-adds these
+        -- whenever it refreshes a skin, so they are re-checked on every apply
+        for _, child in ipairs(part:GetChildren()) do
+            if child:IsA("SurfaceAppearance") then
+                if not rec.seen[child] then
+                    rec.seen[child] = true
+                    local tint
+                    pcall(function() tint = child.Color end)
+                    table.insert(rec.surfaces, {sa = child, color = tint})
+                end
+                pcall(function() child.Parent = nil end)
+            elseif child:IsA("SpecialMesh") then
+                if child.TextureId ~= "" then
+                    if not rec.seen[child] then
+                        rec.seen[child] = true
+                        table.insert(rec.meshes, {mesh = child, texture = child.TextureId})
+                    end
+                    pcall(function() child.TextureId = "" end)
+                end
+            elseif child:IsA("Texture") or child:IsA("Decal") then
+                if not rec.seen[child] then
+                    rec.seen[child] = true
+                    table.insert(rec.overlays, child)
+                end
+                pcall(function() child.Parent = nil end)
+            end
+        end
+        if part:IsA("MeshPart") and part.TextureID ~= "" then
+            if rec.texture == nil then
+                pcall(function() rec.texture = part.TextureID end)
+            end
+            pcall(function() part.TextureID = "" end)
+        end
+    end
+
+    -- keep=true restores the colours but keeps the records, so the same revert can be
+    -- enforced again a moment later (the game sometimes repaints right after us)
+    local function partRestore(store, keep)
+        for part, rec in pairs(store) do
+            if part and part.Parent then
+                pcall(function() part.Color = rec.color end)
+                for _, entry in ipairs(rec.surfaces) do
+                    if entry.sa then
+                        if not entry.sa.Parent then pcall(function() entry.sa.Parent = part end) end
+                        if entry.color then pcall(function() entry.sa.Color = entry.color end) end
+                    end
+                end
+                for _, entry in ipairs(rec.meshes) do
+                    if entry.mesh and entry.mesh.Parent and entry.texture then
+                        pcall(function() entry.mesh.TextureId = entry.texture end)
+                    end
+                end
+                for _, overlay in ipairs(rec.overlays) do
+                    if overlay and not overlay.Parent then pcall(function() overlay.Parent = part end) end
+                end
+                if rec.texture and part:IsA("MeshPart") then
+                    pcall(function() part.TextureID = rec.texture end)
+                end
+            end
+            if not keep or not part.Parent then store[part] = nil end
+        end
+    end
+
+    local function tintSequence(seq, color)
+        if typeof(seq) ~= "ColorSequence" then return nil end
+        local points = seq.Keypoints
+        local keys = {}
+        for i = 1, #points do
+            local point = points[i]
+            keys[i] = ColorSequenceKeypoint.new(point.Time, point.Value:Lerp(color, 1))
+        end
+        if #keys == 0 then return nil end
+        if #keys == 1 then return ColorSequence.new(keys[1].Value) end
+        return ColorSequence.new(keys)
+    end
+
+    local function vfxTint(store, obj, color)
+        if obj:IsA("ParticleEmitter") or obj:IsA("Trail") then
+            local original = store.color[obj]
+            if original == nil then
+                original = obj.Color
+                store.color[obj] = original
+            end
+            local seq = tintSequence(original, color)
+            if seq then pcall(function() obj.Color = seq end) end
+        elseif obj:IsA("Beam") then
+            local original = store.color[obj]
+            if original == nil then
+                original = obj.Color
+                store.color[obj] = original
+            end
+            local seq = tintSequence(original, color)
+            if seq then pcall(function() obj.Color = seq end) end
+            local second = store.beam2[obj]
+            if second == nil then
+                second = obj.Color2
+                store.beam2[obj] = second
+            end
+            local seq2 = tintSequence(second, color)
+            if seq2 then pcall(function() obj.Color2 = seq2 end) end
+        elseif obj:IsA("PointLight") or obj:IsA("SurfaceLight") or obj:IsA("SpotLight") then
+            local original = store.light[obj]
+            if original == nil then
+                original = obj.Color
+                store.light[obj] = original
+            end
+            pcall(function() obj.Color = color end)
+        end
+    end
+
+    local function vfxRestore(store, keep)
+        for obj, original in pairs(store.color) do
+            if obj and obj.Parent then pcall(function() obj.Color = original end) end
+            if not keep or not obj.Parent then store.color[obj] = nil end
+        end
+        for obj, original in pairs(store.beam2) do
+            if obj and obj.Parent then pcall(function() obj.Color2 = original end) end
+            if not keep or not obj.Parent then store.beam2[obj] = nil end
+        end
+        for obj, original in pairs(store.light) do
+            if obj and obj.Parent then pcall(function() obj.Color = original end) end
+            if not keep or not obj.Parent then store.light[obj] = nil end
+        end
+    end
+
+    -- ========================================================== sword override
+    local Sword = {
+        On = false, R = 0, G = 200, B = 255,
+        Parts = newPartStore(), VFX = newVFXStore(),
+    }
+
+    local function swordColor()
+        return colorFromBytes(Sword.R, Sword.G, Sword.B)
+    end
+
+    local function isSwordModelName(name)
+        if type(name) ~= "string" or name == "" then return false end
+        local ok, data = pcall(function() return swordModule:GetSword(name) end)
+        if ok and data then return true end
+        local ok2, exists = pcall(swordExists, name)
+        return ok2 and exists == true
+    end
+
+    local function swordTargetModel()
+        local character = LocalPlayer.Character
+        if not character then return nil end
+        local name = character:GetAttribute("CurrentlyEquippedSword")
+        if type(name) ~= "string" or name == "" then
+            name = LocalPlayer:GetAttribute("CurrentlyEquippedSword")
+        end
+        if type(name) == "string" and name ~= "" then
+            local model = character:FindFirstChild(name)
+            if model and model:IsA("Model") then return model end
+        end
+        for _, child in ipairs(character:GetChildren()) do
+            if child:IsA("Model") and child:FindFirstChildWhichIsA("BasePart", true)
+                and isSwordModelName(child.Name) then
+                return child
+            end
+        end
+        return nil
+    end
+
+    local slashSeen = setmetatable({}, {__mode = "k"})
+    -- bumped on every colour change so already-painted effects get repainted too
+    local paintStamp = 1
+    local slashHistorySeen = setmetatable({}, {__mode = "k"})
+    -- every effect part we repaint is recorded here so it can be reverted exactly
+    -- One store for every part we paint. Two stores meant a part could be recorded twice:
+    -- the second record captured the value we had already painted on it, and that record
+    -- was the one restored last, leaving parts stuck on the custom colour.
+    local slashParts = Sword.Parts
+
+    -- single revert path used by every toggle-off, reload and unload
+    local function restoreAll(keep)
+        pcall(partRestore, slashParts, keep)
+        pcall(vfxRestore, Sword.VFX, keep)
+        paintStamp += 1
+        if not keep then
+            for inst in pairs(slashSeen) do slashSeen[inst] = nil end
+            for inst in pairs(slashHistorySeen) do slashHistorySeen[inst] = nil end
+        end
+    end
+
+    -- confirms a revert really took: anything still holding a painted value is re-set
+    local function verifyParts(store)
+        local stuck = 0
+        for part, rec in pairs(store) do
+            if part and part.Parent then
+                local same = true
+                pcall(function() same = part.Color == rec.color end)
+                if not same then
+                    pcall(function() part.Color = rec.color end)
+                    pcall(function() same = part.Color == rec.color end)
+                    if not same then stuck += 1 end
+                end
+            end
+        end
+        return stuck
+    end
+
+    local function verifyVFX(store)
+        local stuck = 0
+        for obj, original in pairs(store.color) do
+            if obj and obj.Parent then
+                local same = true
+                pcall(function() same = obj.Color == original end)
+                if not same then
+                    pcall(function() obj.Color = original end)
+                    stuck += 1
+                end
+            end
+        end
+        for obj, original in pairs(store.beam2) do
+            if obj and obj.Parent then
+                local same = true
+                pcall(function() same = obj.Color2 == original end)
+                if not same then pcall(function() obj.Color2 = original end); stuck += 1 end
+            end
+        end
+        for obj, original in pairs(store.light) do
+            if obj and obj.Parent then
+                local same = true
+                pcall(function() same = obj.Color == original end)
+                if not same then pcall(function() obj.Color = original end); stuck += 1 end
+            end
+        end
+        return stuck
+    end
+
+    local restoreDeadline = 0
+    local restoreExtensions = 0
+
+    local function restoreEverything(keep)
+        pcall(restoreAll, keep)
+    end
+
+    -- A single revert is not enough: the game repaints its own effects a frame later and
+    -- effects spawn slightly late, which is why colours used to stick until a respawn.
+    -- So the revert is enforced for a few seconds after the toggle goes off.
+    local function requestRestore()
+        restoreDeadline = os.clock() + 8
+        restoreEverything(true)
+    end
+
+    local function effectLike(inst)
+        return inst:IsA("Model") or inst:IsA("BasePart")
+    end
+
+    local function hasVFX(inst)
+        for _, d in ipairs(inst:GetDescendants()) do
+            if d:IsA("ParticleEmitter") or d:IsA("Trail") or d:IsA("Beam") then return true end
+        end
+        return false
+    end
+
+    -- Anything the game spawns inside my own character counts as my effect, so the
+    -- slash does not have to have a predictable name to get overridden.
+    local function isMyEffect(inst)
+        if not inst or not inst.Parent then return false end
+        if not effectLike(inst) then return false end
+        if inst == LocalPlayer.Character then return false end
+        -- the equipped sword is painted by the sword path; painting it twice used to
+        -- record our own colour as its "original" and leave it stuck after a revert
+        local sword = swordTargetModel()
+        if sword then
+            local okS, insideSword = pcall(function()
+                return inst == sword or inst:IsDescendantOf(sword)
+            end)
+            if okS and insideSword then return false end
+        end
+        local character = LocalPlayer.Character
+        if character and inst:IsDescendantOf(character) then
+            if inst.Parent == character then return false end
+            -- only real effects: never accessories / body parts / plain handles
+            if hasVFX(inst) then return true end
+        end
+        local name = inst.Name
+        if type(name) ~= "string" then return false end
+        local lower = name:lower()
+        local slash = getgenv().slashName
+        local nameMatch = false
+        if type(slash) == "string" and slash ~= "" and lower:find(slash:lower(), 1, true) then
+            nameMatch = true
+        end
+        if not nameMatch and lower:find("slash", 1, true) then nameMatch = true end
+        if not nameMatch then return false end
+        local host = inst.Parent
+        if host and host:IsA("Model") and host ~= character then
+            if host:FindFirstChildOfClass("Humanoid") then return false end
+        end
+        return true
+    end
+
+    local slashHistory = {}
+
+    local function rememberSlash(inst)
+        if slashHistorySeen[inst] then return end
+        slashHistorySeen[inst] = true
+        local path = "?"
+        pcall(function() path = inst:GetFullName() end)
+        table.insert(slashHistory, 1, ("[%s] %s"):format(inst.ClassName, path))
+        while #slashHistory > 15 do table.remove(slashHistory) end
+    end
+
+    local function tintEffect(inst)
+        if slashSeen[inst] == paintStamp then return end
+        rememberSlash(inst)
+        local color = swordColor()
+        local function one(d)
+            if d:IsA("BasePart") then
+                if d.Transparency < 1 then pcall(partOverride, slashParts, d, color) end
+            else
+                pcall(vfxTint, Sword.VFX, d, color)
+            end
+        end
+        one(inst)
+        for _, d in ipairs(inst:GetDescendants()) do one(d) end
+        slashSeen[inst] = paintStamp
+    end
+
+    local function applySwordColor()
+        local model = swordTargetModel()
+        if not model then return 0 end
+        local color = swordColor()
+        local touched = 0
+        for _, d in ipairs(model:GetDescendants()) do
+            if d:IsA("BasePart") then
+                if d.Transparency < 1 then
+                    pcall(partOverride, Sword.Parts, d, color)
+                    touched += 1
+                end
+            else
+                pcall(vfxTint, Sword.VFX, d, color)
+            end
+        end
+        return touched
+    end
+
+    local slashScanTick = 0
+    local function scanList(list, depth)
+        for _, obj in ipairs(list) do
+            if obj and slashSeen[obj] ~= paintStamp and isMyEffect(obj) then pcall(tintEffect, obj) end
+            if depth > 1 and obj then
+                if obj:IsA("Model") or obj:IsA("Folder") or obj:IsA("BasePart") then
+                    scanList(obj:GetChildren(), depth - 1)
+                end
+            end
+        end
+    end
+
+    local function slashScan()
+        scanList(Workspace:GetChildren(), 2)
+        local character = LocalPlayer.Character
+        if character then scanList(character:GetChildren(), 3) end
+    end
+
+    local slashWatch = {conns = {}, character = nil}
+    local function slashWatchAttach(character)
+        if slashWatch.character == character then return end
+        slashWatch.character = character
+        for _, conn in ipairs(slashWatch.conns) do pcall(function() conn:Disconnect() end) end
+        slashWatch.conns = {}
+        local function handle(child)
+            if not Sword.On or not child then return end
+            task.defer(function()
+                if not Sword.On or not Det.alive then return end
+                if isMyEffect(child) then
+                    pcall(tintEffect, child)
+                    task.delay(0.2, function()
+                        if Det.alive and Sword.On and child.Parent then
+                            pcall(tintEffect, child)
+                        end
+                    end)
+                end
+            end)
+        end
+        local function hook(signal)
+            table.insert(slashWatch.conns, Life.connect(signal, handle))
+        end
+        hook(Workspace.ChildAdded)
+        table.insert(slashWatch.conns, Life.connect(Workspace.DescendantAdded, function(inst)
+            if not Sword.On or not inst then return end
+            if not effectLike(inst) then return end
+            local name = inst.Name
+            if type(name) ~= "string" then return end
+            local lower = name:lower()
+            if not lower:find("slash", 1, true) and not lower:find("effect", 1, true) then return end
+            handle(inst)
+        end))
+        if character then
+            hook(character.ChildAdded)
+            hook(character.DescendantAdded)
+        end
+    end
+
+    getgenv().qzxp_slashDebug = function()
+        local lines = {}
+        local character = LocalPlayer.Character
+        lines[#lines + 1] = "slashName: " .. tostring(getgenv().slashName)
+        lines[#lines + 1] = "character: " .. (character and character:GetFullName() or "none")
+        lines[#lines + 1] = "sword model: " .. (swordTargetModel() and swordTargetModel().Name or "not found")
+        lines[#lines + 1] = "character contents:"
+        if character then
+            local n = 0
+            for _, d in ipairs(character:GetDescendants()) do
+                local vfx = hasVFX(d)
+                if effectLike(d) and (vfx or d:IsA("BasePart")) then
+                    lines[#lines + 1] = ("  [%s] %s vfx=%s tinted=%s"):format(
+                        d.ClassName, d.Name, tostring(vfx), tostring(slashSeen[d] ~= nil))
+                    n += 1
+                    if n >= 40 then break end
+                end
+            end
+        end
+        lines[#lines + 1] = "tinted effects (newest first):"
+        if #slashHistory == 0 then
+            lines[#lines + 1] = "  (none yet - swing once, then run this again)"
+        else
+            for _, entry in ipairs(slashHistory) do lines[#lines + 1] = "  " .. entry end
+        end
+        lines[#lines + 1] = "workspace slash matches:"
+        local slash = tostring(getgenv().slashName or ""):lower()
+        local n = 0
+        for _, d in ipairs(Workspace:GetDescendants()) do
+            local lower = tostring(d.Name):lower()
+            if (slash ~= "" and lower:find(slash, 1, true)) or lower:find("slash", 1, true) then
+                local path = "?"
+                pcall(function() path = d:GetFullName() end)
+                lines[#lines + 1] = ("  [%s] %s vfx=%s tinted=%s"):format(
+                    d.ClassName, path, tostring(hasVFX(d)), tostring(slashSeen[d] ~= nil))
+                n += 1
+                if n >= 20 then break end
+            end
+        end
+        local text = table.concat(lines, "\n")
+        warn("[qzxp slash debug]\n" .. text)
+        return text
+    end
+
+    getgenv().qzxp_slashHistory = function()
+        return #slashHistory > 0 and table.concat(slashHistory, "\n") or "(empty)"
+    end
+
+    -- ------------------------------------------------------------- lifecycles
+    getgenv().qzxp_swordColorApply = function() return applySwordColor() end
+    getgenv().qzxp_swordDebug = function()
+        local lines = {}
+        local model = swordTargetModel()
+        lines[#lines + 1] = ("on=%s colour=%s rgb=%d,%d,%d stamp=%d"):format(
+            tostring(Sword.On), colorToHex(swordColor()), Sword.R, Sword.G, Sword.B, paintStamp)
+        lines[#lines + 1] = "model: " .. (model and model:GetFullName() or "not found")
+        if model then
+            for _, d in ipairs(model:GetDescendants()) do
+                if d:IsA("BasePart") then
+                    local rec = Sword.Parts[d]
+                    local saCount = 0
+                    for _, c in ipairs(d:GetChildren()) do
+                        if c:IsA("SurfaceAppearance") then saCount += 1 end
+                    end
+                    local cur, orig = "?", "-"
+                    pcall(function() cur = colorToHex(d.Color) end)
+                    pcall(function() if rec then orig = colorToHex(rec.color) end end)
+                    lines[#lines + 1] = ("  [%s] %s transp=%.2f colour=%s original=%s sa=%d textured=%s"):format(
+                        d.ClassName, d.Name, d.Transparency, cur, orig, saCount,
+                        tostring(d:IsA("MeshPart") and d.TextureID ~= ""))
+                elseif d:IsA("ParticleEmitter") or d:IsA("Trail") or d:IsA("Beam") then
+                    lines[#lines + 1] = ("  [%s] %s recorded=%s"):format(
+                        d.ClassName, d.Name, tostring(Sword.VFX.color[d] ~= nil))
+                end
+            end
+        end
+        lines[#lines + 1] = "painted effects:"
+        local n = 0
+        for inst, stamp in pairs(slashSeen) do
+            if inst.Parent then
+                local path = "?"
+                pcall(function() path = inst:GetFullName() end)
+                lines[#lines + 1] = ("  %s stamp=%s"):format(path, tostring(stamp))
+                n += 1
+                if n >= 15 then break end
+            end
+        end
+        local text = table.concat(lines, "\n")
+        warn("[qzxp sword debug]\n" .. text)
+        return text
+    end
+    getgenv().qzxp_restoreSwordColor = function() pcall(requestRestore) end
+
+    -- enforced revert window: keeps every recorded colour at its original value for a few
+    -- seconds after a toggle goes off, then purges the records
+    spawnTracked(function()
+        while task.wait(0.2) do
+            if not Det.alive then return end
+            if restoreDeadline > 0 then
+                if os.clock() >= restoreDeadline then
+                    if not Sword.On then
+                        local stuck = 0
+                        pcall(function()
+                            stuck = verifyParts(slashParts) + verifyVFX(Sword.VFX)
+                        end)
+                        if stuck > 0 and restoreExtensions < 5 then
+                            restoreExtensions += 1
+                            restoreDeadline = os.clock() + 2
+                        else
+                            if stuck > 0 then
+                                warn("[qzxp] revert left " .. stuck .. " instance(s) painted")
+                            end
+                            pcall(restoreEverything, false)
+                            restoreDeadline = 0
+                            restoreExtensions = 0
+                        end
+                    else
+                        restoreDeadline = 0
+                        restoreExtensions = 0
+                    end
+                elseif not Sword.On then
+                    pcall(restoreEverything, true)
+                end
+            end
+        end
+    end)
+    spawnTracked(function()
+        while task.wait(0.2) do
+            if not Det.alive then return end
+            if Sword.On then
+                pcall(applySwordColor)
+                slashScanTick += 1
+                if slashScanTick % 5 == 0 then pcall(slashScan) end
+            end
+        end
+    end)
+    qzxpTrackUI(Life.connect(LocalPlayer.CharacterAdded, function(character)
+        task.defer(function()
+            if not Det.alive then return end
+            if Sword.On then pcall(restoreAll, true) end
+            slashWatchAttach(character)
+            if Sword.On then
+                task.delay(1.2, function()
+                    if Det.alive and Sword.On then pcall(applySwordColor) end
+                end)
+            end
+        end)
+    end))
+    Life.onStop(function()
+        Sword.On = false
+        pcall(restoreEverything, false)
+        for _, conn in ipairs(slashWatch.conns) do pcall(function() conn:Disconnect() end) end
+        slashWatch.conns = {}
+        getgenv().qzxp_slashDebug = nil
+        getgenv().qzxp_slashHistory = nil
+        getgenv().qzxp_swordColorApply = nil
+        getgenv().qzxp_swordDebug = nil
+        getgenv().qzxp_restoreSwordColor = nil
+    end)
+
+    -- ---------------------------------------------------------------- ui bits
+    local function addColorPreview(section)
+        local row = section:_row(26)
+        local swatch = mk("Frame", {Size = UDim2.new(1, -32, 0, 20), Position = UDim2.fromOffset(16, 3),
+            BackgroundColor3 = Color3.fromRGB(255, 255, 255), BorderSizePixel = 0}, row)
+        addCorner(swatch, 6); addStroke(swatch, "Border", 1, 0.3)
+        local label = mk("TextLabel", {Size = UDim2.new(1, 0, 1, 0), BackgroundTransparency = 1,
+            Font = FONTM, TextSize = 11, TextColor3 = Color3.fromRGB(15, 15, 15),
+            TextXAlignment = Enum.TextXAlignment.Left, Text = ""}, swatch)
+        mk("UIPadding", {PaddingLeft = UDim.new(0, 8)}, label)
+        return function(color)
+            swatch.BackgroundColor3 = color
+            local lum = 0.299 * color.R + 0.587 * color.G + 0.114 * color.B
+            label.TextColor3 = lum > 0.55 and Color3.fromRGB(15, 15, 15) or Color3.fromRGB(245, 245, 245)
+            label.Text = colorToHex(color)
+        end
+    end
+    local function setOpt(id, value)
+        local o = Options[id]
+        if o and o.SetValue then pcall(function() o:SetValue(value) end) end
+    end
+
+    -- =========================================================== Sword Colors
+    local scPreview
+    local function scSync()
+        if scPreview then scPreview(swordColor()) end
+        if Sword.On then
+            -- new stamp: the model and every already-painted effect are redone
+            paintStamp += 1
+            pcall(applySwordColor)
+            pcall(slashScan)
+        end
+    end
+
+    local sSword = Tabs.Swords:AddSection("Sword Colors")
+    sSword:AddToggle("SwordColorToggle", {Title = "Sword Colour", Default = false, Callback = function(v)
+        Sword.On = v
+        if v then
+            slashWatchAttach(LocalPlayer.Character)
+            local touched = applySwordColor()
+            notify({Title = "Sword Colors", Content = touched > 0 and "On" or "Waiting for sword", Duration = 2})
+        else
+            pcall(requestRestore)
+            notify({Title = "Sword Colors", Content = "Off - original colours restored", Duration = 2})
+        end
+    end})
+    sSword:AddDropdown("SCPreset", {Title = "Colour", Values = PRESET_ORDER, Default = "Cyan",
+        Multi = false, Callback = function(v)
+        local color = PRESET_COLORS[v]
+        if not color then return end
+        Sword.R, Sword.G, Sword.B = colorToBytes(color)
+        setOpt("SCR", Sword.R); setOpt("SCG", Sword.G); setOpt("SCB", Sword.B)
+        scSync()
+    end})
+    scPreview = addColorPreview(sSword)
+    sSword:AddSlider("SCR", {Title = "Red", Min = 0, Max = 255, Default = 0, Rounding = 0,
+        Callback = function(v) Sword.R = v; scSync() end})
+    sSword:AddSlider("SCG", {Title = "Green", Min = 0, Max = 255, Default = 200, Rounding = 0,
+        Callback = function(v) Sword.G = v; scSync() end})
+    sSword:AddSlider("SCB", {Title = "Blue", Min = 0, Max = 255, Default = 255, Rounding = 0,
+        Callback = function(v) Sword.B = v; scSync() end})
+    scSync()
+end
 
 do
 
